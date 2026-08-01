@@ -1,0 +1,13 @@
+# Secret / test data - never commit these
+kagi_api_key.env
+kagi_sample.md
+
+# Python build artifacts
+__pycache__/
+*.pyc
+
+# Built plugin zip (build locally via build_plugin.sh, attach to Releases)
+kagi_amazon_plugin.zip
+
+# Vendored calibre source checkout used for reference/testing
+calibre/
