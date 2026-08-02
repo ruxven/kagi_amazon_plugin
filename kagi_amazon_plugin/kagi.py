@@ -112,6 +112,37 @@ def asin_from_url(url):
     return m.group(1) if m else None
 
 
+def isbn_from_url(url):
+    m = re.search(r'/dp/([0-9]{10,13})', url)
+    return m.group(1) if m else None
+
+
+def normalize_product_url(url):
+    '''Reduce an Amazon product URL to the canonical short form
+    https://www.amazon.<tld>/dp/<ASIN or ISBN>. The stock plugin uses this
+    form and Kagi returns a consistently complete extract for it, whereas the
+    long-form slug URLs from search can yield truncated pages.'''
+    m = re.search(
+        r'(https?://www\.amazon\.[^/]+/)(?:-[A-Za-z-]{2,12}/)?[^/]*/dp/([A-Z0-9]{10})',
+        url,
+    )
+    return m.group(1) + 'dp/' + m.group(2) if m else url
+
+
+def is_valid_asin(asin, markdown=''):
+    '''An Amazon ASIN is a 10 character base62 code; older books reuse their
+    ISBN-10 as the ASIN, so an all-digit value is legal. A 10 digit value that
+    is the leading part of an ISBN-13 found on the page is a URL-substring
+    artifact rather than a real ASIN.'''
+    if not asin or not re.match(r'^[A-Z0-9]{10}$', asin):
+        return False
+    if len(asin) == 10 and asin.isdigit() and markdown:
+        m = re.search(r'[0-9]{13}', markdown)
+        if m and m.group(0)[:10] == asin:
+            return False
+    return True
+
+
 _LOCALE_PATH_RE = re.compile(r'^/-\/[A-Za-z-]{2,12}/')
 
 
@@ -350,6 +381,90 @@ def _parse_date_fuzzy(raw_date, domain='com'):
     return None
 
 
+_DESC_HEADING_RE = re.compile(
+    r'^#{1,3}\s+Purchase options and add-ons\b', re.IGNORECASE | re.MULTILINE
+)
+
+_DESC_NOISE_RE = re.compile(
+    r'^(?:'
+    r'Sorry, there was a problem[^\n]*|'
+    r'See all formats and editions|'
+    r'Format:\s*\w+[^\n]*|'
+    r'\(\d[\d,]*\)\s*$'
+    r')',
+    re.IGNORECASE
+)
+
+_IMAGE_LINE_RE = re.compile(r'^\s*!\[[^\]]*\]\([^)]*\)\s*$')
+
+
+def _clean_description_block(block):
+    '''Strip the Amazon buy-box noise out of a description block, leaving just
+    the book blurb text: the buy-box JSON blob, promo tables, images, heading
+    lines and assorted UI noise.'''
+    idx = block.find('Report an issue with this product or seller')
+    if idx != -1:
+        block = block[:idx]
+    lines = []
+    for ln in block.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        # Buy-box JSON blob: a single huge line wrapped in braces
+        if len(s) > 100 and s.startswith('{') and s.endswith('}'):
+            continue
+        # Promo/attribute table rows and image-only lines
+        if s.startswith('|') or _IMAGE_LINE_RE.match(s):
+            continue
+        # Heading lines (any level) and UI noise
+        if re.match(r'^#{1,6}\s+\S', s) or _DESC_NOISE_RE.match(s):
+            continue
+        lines.append(s)
+    block = '\n'.join(lines)
+    block = _strip_md(block)
+    block = re.sub(r'\[.*?\]\(.*?\)', '', block)
+    block = re.sub(r'[ \t]+\n', '\n', block)
+    block = re.sub(r'\n{3,}', '\n\n', block)
+    return block.strip()
+
+
+def _is_good_description(text):
+    if len(text) < 60:
+        return False
+    if '{"' in text[:200]:
+        return False
+    sentences = len(re.findall(r'[.!?]\s+', text))
+    if sentences < 2:
+        return False
+    # Refuse blocks that are mostly noise/lists with little prose
+    return True
+
+
+def _extract_description(markdown):
+    '''Return the book's description blurb (the text near the top of the
+    product page, before the section headings) or '' if none is usable.
+    Print pages carry it after the "Purchase options and add-ons" heading;
+    Kindle-style pages after the buy-box <hr> divider.'''
+    m = _DESC_HEADING_RE.search(markdown)
+    if m:
+        after = markdown[m.end():]
+        endm = re.search(r'\n#{1,3}\s+\S', after)
+        block = after[:endm.start()] if endm else after
+        desc = _clean_description_block(block)
+        if _is_good_description(desc):
+            return desc
+
+    hr = re.search(r'^\s*[-*_]{3,}\s*$', markdown, re.MULTILINE)
+    if hr:
+        after = markdown[hr.end():]
+        endm = re.search(r'\n#{1,4}\s+\S', after)
+        block = after[:endm.start()] if endm else after
+        desc = _clean_description_block(block)
+        if _is_good_description(desc):
+            return desc
+    return ''
+
+
 def parse_markdown_book(markdown, asin, domain, log=None):
     """Parse Kagi extract markdown for an Amazon product page into a Metadata object."""
     from calibre.ebooks.metadata import check_isbn
@@ -384,7 +499,13 @@ def parse_markdown_book(markdown, asin, domain, log=None):
             details.setdefault(key, value)
     bullet_asin = details.get('asin')
     if not asin and bullet_asin:
-        asin = re.sub(r'\D', '', bullet_asin) or None
+        cand = bullet_asin.strip().upper()
+        if is_valid_asin(cand, markdown):
+            asin = cand
+        else:
+            digits = re.sub(r'\D', '', cand)
+            if digits and is_valid_asin(digits, markdown):
+                asin = digits
 
     # --- Title ---
     pd_pos = re.search(
@@ -541,20 +662,25 @@ def parse_markdown_book(markdown, asin, domain, log=None):
             if url.startswith('http'):
                 cover_url = url
 
-    # --- Comments / description ---
-    cm = re.search(
-        r'^#{1,2}\s+(?:Editorial Reviews|Book Description|Product Description)\b',
-        markdown, re.MULTILINE | re.IGNORECASE
-    )
-    if cm:
-        after = markdown[cm.end():]
-        endm = re.search(r'\n#{1,2}\s+\S', after)
-        block = after[:endm.start()] if endm else after
-        block = re.sub(r'^#{1,3}\s+.*$', '', block, flags=re.MULTILINE)
-        block = _strip_md(block)
-        block = re.sub(r'\[.*?\]\(.*?\)', '', block)
-        desc = block.strip()
-        comments = _text_to_html(desc) if desc else ''
+    # --- Comments / description: prefer the book's own blurb at the top of
+    #     the page; fall back to the Editorial Reviews section. ---
+    desc = _extract_description(markdown)
+    comments = _text_to_html(desc) if desc else ''
+
+    if not comments:
+        cm = re.search(
+            r'^#{1,2}\s+(?:Editorial Reviews|Book Description|Product Description)\b',
+            markdown, re.MULTILINE | re.IGNORECASE
+        )
+        if cm:
+            after = markdown[cm.end():]
+            endm = re.search(r'\n#{1,2}\s+\S', after)
+            block = after[:endm.start()] if endm else after
+            block = re.sub(r'^#{1,3}\s+.*$', '', block, flags=re.MULTILINE)
+            block = _strip_md(block)
+            block = re.sub(r'\[.*?\]\(.*?\)', '', block)
+            desc = block.strip()
+            comments = _text_to_html(desc) if desc else ''
 
     if not comments:
         m = re.search(
@@ -567,19 +693,8 @@ def parse_markdown_book(markdown, asin, domain, log=None):
             desc = re.sub(r'\[.*?\]\(.*?\)', '', desc)
             comments = _text_to_html(desc) if desc else ''
 
-    if not comments:
-        # Kindle-style blurb: plain paragraphs after the buy-box <hr> divider
-        hr = re.search(r'^\s*[-*_]{3,}\s*$', markdown, re.MULTILINE)
-        if hr:
-            after = markdown[hr.end():]
-            endm = re.search(r'\n#{1,3}\s+\S', after)
-            block = after[:endm.start()] if endm else after
-            block = _strip_md(block)
-            block = re.sub(r'\[.*?\]\(.*?\)', '', block)
-            desc = block.strip()
-            sentences = len(re.findall(r'[.!?]\s+', desc))
-            if len(desc) > 200 and sentences >= 2 and '{"' not in desc[:200]:
-                comments = _text_to_html(desc) if desc else ''
+    if asin and not is_valid_asin(asin, markdown):
+        asin = None
 
     if not title and not asin:
         if log:
@@ -593,7 +708,8 @@ def parse_markdown_book(markdown, asin, domain, log=None):
 
     idtype = 'amazon' if domain == 'com' else 'amazon_' + domain
     mi = Metadata(title, authors)
-    mi.set_identifier(idtype, asin)
+    if asin:
+        mi.set_identifier(idtype, asin)
     mi.has_cover = bool(cover_url)
 
     if isbn:

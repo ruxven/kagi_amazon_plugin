@@ -6,6 +6,7 @@ from __future__ import absolute_import, division, print_function, unicode_litera
 import time
 from functools import partial
 
+from calibre.ebooks.metadata import check_isbn
 from calibre.ebooks.metadata.sources.amazon import (
     Amazon,
     SearchFailed,
@@ -65,7 +66,15 @@ class HybridWorker(Worker):
         if not api_key:
             self.log.error('No Kagi API key configured, cannot fetch details for: %r' % self.url)
             return
-        asin = kagi.asin_from_url(self.url)
+        raw_asin = kagi.asin_from_url(self.url)
+        url_isbn = kagi.isbn_from_url(self.url)
+        if raw_asin and url_isbn and len(url_isbn) == 13 and raw_asin == url_isbn[:10]:
+            # The URL is an ISBN-13 product link (/dp/<isbn>); the 10 character
+            # asin is just the leading substring. Let the parser pick up the
+            # real ASIN from the page's product details instead.
+            raw_asin = None
+        asin = raw_asin
+        self.log('Kagi extract: POST %s url=%r' % (kagi.KAGI_API_BASE + '/extract', self.url))
         try:
             markdown = kagi.kagi_extract_one(api_key, self.url, log=self.log, timeout=self.timeout)
         except Exception:
@@ -82,12 +91,14 @@ class HybridWorker(Worker):
             self.log.error('Failed to parse Kagi extract for: %r' % self.url)
             return
         mi, cover_url = res
+        idtype = 'amazon' if self.domain == 'com' else 'amazon_' + self.domain
+        asin = mi.identifiers.get(idtype) or asin
         if cover_url:
             self.cover_url = cover_url
         self.amazon_id = asin
-        if mi.isbn:
+        if mi.isbn and asin:
             self.plugin.cache_isbn_to_identifier(mi.isbn, asin)
-        if cover_url:
+        if cover_url and asin:
             self.plugin.cache_identifier_to_cover_url(asin, cover_url)
         mi.source_relevance = self.relevance
         self.plugin.clean_downloaded_metadata(mi)
@@ -97,7 +108,7 @@ class HybridWorker(Worker):
 
 class KagiAmazon(Amazon):
     name = 'Amazon.com (Kagi)'
-    version = (1, 0, 0)
+    version = (1, 1, 0)
     minimum_calibre_version = (6, 0, 0)
     author = 'Ruxven <ruxven@protonmail.ch>'
     description = _('Downloads metadata and covers from Amazon using the Kagi search and extract APIs')
@@ -148,14 +159,20 @@ class KagiAmazon(Amazon):
 
     def search_kagi(self, br, testing, log, abort, title, authors, identifiers, timeout):
         terms, domain = self.create_query(log, title=title, authors=authors, identifiers=identifiers, for_amazon=False)
-        query = ' '.join(terms)
+        isbn = check_isbn(identifiers.get('isbn', None))
+        if isbn is not None and not (title or authors):
+            query = str(isbn)
+        else:
+            query = ' '.join(terms)
         website = self.get_website_domain(domain)
         site = 'www.amazon.' + website
-        log('Making Kagi search query: %r on %s' % (query, site))
+        limit = 10
+        log('Kagi search: POST %s query=%r limit=%s lens(sites_included)=%r' % (
+            kagi.KAGI_API_BASE + '/search', query, limit, [site]))
         results = kagi.kagi_search(
             self.prefs['kagi_api_key'],
             query,
-            limit=10,
+            limit=limit,
             sites_included=[site],
             log=log,
             timeout=timeout,
@@ -182,6 +199,9 @@ class KagiAmazon(Amazon):
         # so that non-English / locale-specific editions are still usable.
         matches = [u for u in by_asin.values() if not kagi.has_locale_prefix(u)]
         matches += [u for u in by_asin.values() if kagi.has_locale_prefix(u)]
+        # Use the canonical /dp/<asin> short form: the long-form slug URLs that
+        # search returns can yield truncated Kagi extracts.
+        matches = [kagi.normalize_product_url(u) for u in matches]
         matches = matches[:3]
         return matches, query, domain
 
@@ -224,6 +244,32 @@ class KagiAmazon(Amazon):
                 while not abort.is_set() and w.is_alive():
                     w.join(0.2)
                 return None
+
+        isbn = check_isbn(identifiers.get('isbn', None))
+        if isbn is not None and not (title or authors):
+            durl = 'https://www.amazon.%s/dp/%s' % (self.get_website_domain(self.domain), isbn)
+            log('Identifiers contain only an ISBN, fetching the canonical product URL directly: %r' % durl)
+            w = HybridWorker(
+                durl,
+                result_queue,
+                br,
+                log,
+                0,
+                self.domain,
+                self,
+                testing=testing,
+                timeout=timeout,
+                filter_result=partial(self.filter_result, title, authors, identifiers),
+            )
+            w.start()
+            while not abort.is_set() and w.is_alive():
+                w.join(0.2)
+            if abort.is_set():
+                return None
+            if not result_queue.empty():
+                log('Direct ISBN fetch produced a result, skipping search')
+                return None
+            log('Direct ISBN fetch produced no result, falling back to Kagi search')
 
         try:
             matches, query, domain = self.search_kagi(br, testing, log, abort, title, authors, identifiers, timeout)

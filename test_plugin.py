@@ -47,7 +47,9 @@ def main():
     asin = kagi.asin_from_url(url)
     check('asin extracted', bool(asin), str(asin))
 
-    print('\n=== TEST: kagi_extract_one ===')
+    print('\n=== TEST: kagi_extract_one (canonical /dp/<asin> URL) ===')
+    url = kagi.normalize_product_url(url)
+    check('url normalized to short form', url.endswith('/dp/' + asin), url)
     markdown = kagi.kagi_extract_one(api_key, url)
     check('extract returns markdown', bool(markdown),
           ('len=%d' % len(markdown)) if markdown else '')
@@ -75,6 +77,15 @@ def main():
     check('asin identifier set', 'amazon' in mi.get_identifiers(),
           str(mi.get_identifiers()))
     check('comments parsed', bool(mi.comments))
+
+    print('\n=== TEST: URL/ASIN helpers ===')
+    check('asin_from_url', kagi.asin_from_url('https://www.amazon.com/dp/B082D76DHS') == 'B082D76DHS')
+    check('isbn_from_url', kagi.isbn_from_url('https://www.amazon.com/dp/9780743273565') == '9780743273565')
+    check('isbn_from_url none for asin',
+          kagi.isbn_from_url('https://www.amazon.com/dp/B082D76DHS') is None)
+    check('is_valid_asin real', kagi.is_valid_asin('B082D76DHS'))
+    check('is_valid_asin rejects isbn', not kagi.is_valid_asin('9780743273565'))
+    check('is_valid_asin rejects short', not kagi.is_valid_asin('12345'))
 
     print('\n=== TEST: direct cover fetch (ASIN image URL) ===')
     if cover:

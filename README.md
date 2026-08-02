@@ -23,6 +23,13 @@ bot-blocked, so metadata downloads keep working.
   and parse Amazon's HTML directly (rich, accurate DOM parsing). If Amazon
   blocks it (503, CAPTCHA, timeout, unusable page), it transparently falls back
   to the **Kagi extract API** (markdown) and parses the book from that.
+- **ISBN-only lookups** — when a query carries an ISBN but no title/author/ASIN,
+  the canonical product link `…/dp/<isbn>` is fetched directly (Amazon resolves
+  it to the book's ASIN); only if that produces nothing does the plugin fall
+  back to a Kagi search for the bare ISBN.
+- **Canonical URLs** — search-result URLs are reduced to the short `…/dp/<ASIN>`
+  form before fetching, which yields a consistently complete extract (the
+  long-form slug URLs that Kagi search returns can be truncated).
 - **Locales handled** — duplicate results that differ only by Amazon's
   display-locale prefix (`/-/es/`, `/-/en/`, `/-/fr/`, …) are deduplicated by
   ASIN; the site's default-locale URL is preferred, while locale-specific
@@ -31,6 +38,14 @@ bot-blocked, so metadata downloads keep working.
   image, covers are fetched from the deterministic ASIN-based Amazon image URL
   (`https://m.media-amazon.com/images/P/<ASIN>.01....jpg`), which is not
   bot-blocked.
+- **Exact query logging** — every request is logged with its exact endpoint and
+  payload (e.g. `Kagi search: POST …/v1/search query='…' lens(sites_included)=…`).
+  The log is visible in CLI/`calibre-debug` runs and in the GUI's metadata
+  download log (e.g. the "Show details" dialog).
+- **Real book description** — the description is taken from the book's own
+  blurb at the top of the product page (the "Purchase options and add-ons"
+  area on print pages, the buy-box text on Kindle pages), not from the
+  "Editorial Reviews" section; editorial reviews are used only as a fallback.
 - **Same options as Amazon.com** — `domain`, `use_mobi_asin`,
   `prefer_kindle_edition`, plus `kagi_api_key` and `direct_details_first`.
 
