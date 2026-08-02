@@ -99,7 +99,7 @@ class KagiAmazon(Amazon):
     name = 'Amazon.com (Kagi)'
     version = (1, 0, 0)
     minimum_calibre_version = (6, 0, 0)
-    author = 'Community'
+    author = 'Ruxven <ruxven@protonmail.ch>'
     description = _('Downloads metadata and covers from Amazon using the Kagi search and extract APIs')
 
     options = tuple(
